@@ -33,7 +33,8 @@ This skill covers **how to design schemas well** for YugabyteDB: the design patt
   (`pg_stat_statements` or tserver `:13000/statements`), the analyzer also checks each query's
   conditions against the PK and indexes, weighted by calls and mean time; its proposed indexes go
   in the runnable `workload` phase. A statements file spanning several databases needs
-  `--database NAME`. Every change is checked against the end state: no proposal duplicates an
+  `--database NAME`. A PostgreSQL source works too (before a migration): its B-tree indexes are read
+  as YugabyteDB creates them from the same DDL. Every change is checked against the end state: no proposal duplicates an
   existing index, a reshaped primary key, or another proposal.
 
 ## Core Concepts (Read First)
@@ -60,7 +61,7 @@ Read only the section(s) relevant to the user's question:
 
 ## Scripts (review mode)
 
-- `scripts/collect.sh` — read-only collector: schema dump, `stats.json`, per-node `usage/*.json` (TLS: `--sslrootcert`)
+- `scripts/collect.sh` — read-only collector for YugabyteDB or PostgreSQL (engine detected): `stats.json` (catalog, pg_stats, sizes, settings, extensions), per-node `usage/*.json` (complete pg_stat_statements, usage, activity); `--schema-dump` adds `schema.sql` (TLS: `--sslrootcert`)
 - `scripts/export-stats.sql` / `scripts/export-usage.sql` — the exports, runnable by hand with `ysqlsh`
 - `scripts/analyze.py` — offline analyzer (stdlib Python): bundle or `schema.sql` → `findings.json`, `report.html` (`--format md` for `report.md`), `changes-{minimal,ideal}.sql`, `rollback-{minimal,ideal}.sql`; `--database NAME` keeps one database's statements
 - `scripts/schema_sql.py` — parses `schema.sql` (ysql_dump or hand-written DDL) into the catalog, for schema-only review (`analyze.py schema.sql`)

@@ -32,29 +32,36 @@ offline:  customer ────┴──> bundle/ ──> analyze.py ──> fin
 
 | File | Produced by | Needed for | Evidence level |
 |---|---|---|---|
-| `stats.json` | `scripts/export-stats.sql` (one node) | **required**: catalog, sharding, pg_stats, tablets | `schema`, `stats` |
-| `usage/<node>.json` | `scripts/export-usage.sql` (**every** node) | unused indexes, pg_stat_statements with DocDB metrics | `workload` |
+| `stats.json` | `scripts/export-stats.sql` (one node) | **required**: catalog, sharding, pg_stats, tablets (YugabyteDB), plus the environment: table/index/database sizes, extensions, all settings, object counts, column types, sequences with their last value | `schema`, `stats` |
+| `usage/<node>.json` | `scripts/export-usage.sql` (**every** node) | unused indexes; the complete `pg_stat_statements` (with DocDB metrics on YugabyteDB 2025.1+); the full `pg_stat_user_tables` / `pg_stat_user_indexes` / `pg_statio_user_tables`, `pg_stat_database`, and an aggregated `pg_stat_activity` snapshot | `workload` |
 | `statements/*.json` | tserver `:13000/statements` per node, or a consolidated file | workload checks when `usage/` has no statements | `workload` |
-| `schema.sql` | `ysql_dump --schema-only --include-yb-metadata` | reading DDL, replay; the analyzer's input when there is no `stats.json` (schema-only review) | `schema` |
+| `schema.sql` | optional (`collect.sh --schema-dump`): `ysql_dump --schema-only --include-yb-metadata`, or `pg_dump --schema-only` for PostgreSQL | reading DDL, replay; the analyzer's input when there is no `stats.json` (schema-only review) | `schema` |
 
 **Evidence levels** in every finding:
 - **schema**: derived from DDL alone. A candidate, it needs confirmation.
 - **stats**: backed by `pg_stats` / row counts. Likely.
 - **workload**: backed by statements or usage counters. Confirmed by real traffic.
 
-**Per-node data.** `pg_stat_user_indexes`, `pg_stat_user_tables` and `pg_stat_statements` are
-kept per tserver. Usage from one node can call an index "unused" that another node scans all day.
+**Per-node data.** `pg_stat_user_indexes`, `pg_stat_user_tables`, `pg_stat_statements`,
+`pg_stat_database` and `pg_stat_activity` are kept per tserver. Usage from one node can call an index "unused" that another node scans all day.
 The analyzer downgrades unused-index findings to `info` unless every node is present.
 
 ### Collecting
 
-Live, from any machine that can reach the cluster:
+Live, from any machine that can reach the cluster or server. `collect.sh` detects the engine
+(YugabyteDB or PostgreSQL) on connect:
 
 ```bash
-scripts/collect.sh -h <host> -d <db> -U <readonly_user> -o bundle
-#   --nodes h1,h2,h3     when yb_servers() addresses aren't reachable from here
+scripts/collect.sh -h <host> -d <db> -U <readonly_user> -o bundle          # YugabyteDB (port 5433)
+scripts/collect.sh -h <host> -p 5432 -d <db> -U <readonly_user> -o bundle  # PostgreSQL
+#   --schema-dump        also write schema.sql (off by default: the analyzer works from stats.json)
+#   --stmt-limit N       keep the top N statements by calls plus the top N by total time
+#                        (default: every statement in pg_stat_statements)
+#   --no-sizes           skip table/index/database sizes (slow on very large YugabyteDB schemas)
+#   --nodes h1,h2,h3     YugabyteDB: when yb_servers() addresses aren't reachable from here;
+#                        PostgreSQL: the primary plus read replicas that serve queries
 #   --values-mode none   export no pg_stats sample values at all
-#   --endpoint           also fetch http://<node>:13000/statements
+#   --endpoint           YugabyteDB: also fetch http://<node>:13000/statements
 #   --sslrootcert ca.crt TLS: verify the server against this CA (sslmode defaults to verify-ca)
 #   --sslmode verify-full  when node host names match the certificate
 #   --sslcert/--sslkey   client certificate authentication
@@ -63,19 +70,23 @@ scripts/collect.sh -h <host> -d <db> -U <readonly_user> -o bundle
 
 For TLS-enabled clusters (yugabyted `--secure`, YBA "encryption in transit"), pass the cluster's
 root CA, e.g. `--sslrootcert <base_dir>/certs/ca.crt` for yugabyted. The same settings are
-exported as `PGSSLMODE` / `PGSSLROOTCERT` / `PGSSLCERT` / `PGSSLKEY`, so `ysql_dump` and every
-`ysqlsh` call use them. Hand-run commands take the same env vars or a connection string:
+exported as `PGSSLMODE` / `PGSSLROOTCERT` / `PGSSLCERT` / `PGSSLKEY`, so the dump tool and every
+`ysqlsh` / `psql` call use them. Grant the role `pg_read_all_stats` (YugabyteDB and PostgreSQL 10+)
+so it sees every session's statements and activity, not only its own. Hand-run commands take the same env vars or a connection string:
 `ysqlsh "host=<h> dbname=<db> sslmode=verify-ca sslrootcert=ca.crt" -f export-stats.sql ...`
 
 Or by hand (what to send a customer):
 
 ```bash
-ysql_dump -h <host> -d <db> --schema-only --include-yb-metadata -f schema.sql
 ysqlsh -h <host> -d <db> -X -q -f export-stats.sql -o stats.json
 for n in <every tserver>; do
   ysqlsh -h $n -d <db> -X -q -f export-usage.sql -o usage/$n.json
 done
+ysql_dump -h <host> -d <db> --schema-only --include-yb-metadata -f schema.sql   # optional
 ```
+
+The same two SQL files run on PostgreSQL with `psql` (`-v sizes=off` and `-v stmt_limit=N` work
+there too); see [PostgreSQL source](#postgresql-source).
 
 `values_mode` (export-stats.sql, `-v values_mode=...`):
 - `lowcard` (default): sample values only for columns whose MCV list covers every value (≤ 64
@@ -83,7 +94,27 @@ done
 - `none`: no sample values.
 - `all`: every column's MCVs (may contain customer data).
 
-`histogram_bounds` are never exported.
+`histogram_bounds` are never exported, and table rows are never read. Sizes come from the size
+functions: on YugabyteDB they are tablet-leader estimates (`pg_database_size` isn't supported there,
+so the report sums table and index sizes), colocated tables report none, and older releases may not
+support them at all; a size section that fails is left empty and the export continues.
+
+### PostgreSQL source
+
+Point the same collector at PostgreSQL (for example before a migration) to see how the schema will
+behave on YugabyteDB. The workload and statistics are the source's, which is what makes this more
+useful than reviewing a bare `pg_dump`:
+
+- `export-stats.sql` and `export-usage.sql` run unchanged on PostgreSQL; the YugabyteDB-only parts
+  (tablets, `yb_servers()`) are skipped and `stats.json` records `"engine": "postgresql"`.
+- The analyzer reads each B-tree index as YugabyteDB will create it from the same DDL: the first key
+  column HASH unless the DDL orders it (`DESC`; the catalog can't tell an explicit `ASC` from the
+  default), the rest range. If the target runs with `yb_use_hash_splitting_by_default = off`, pass
+  `--range-default` and every key is read as range. The bundle warnings state the assumption.
+- Tablet-count checks are skipped (no tablets yet); everything driven by statistics and statements
+  works as on YugabyteDB.
+- The change sets are YugabyteDB DDL: apply them on the target after migrating the schema, or fold
+  them into the migrated DDL. Their `prepare` phase (`ANALYZE`) belongs on the target too.
 
 ### Statements file formats accepted
 
@@ -164,7 +195,9 @@ python3 scripts/analyze.py bundle --format md   # report.md instead of report.ht
 python3 scripts/analyze.py bundle --out out/
 ```
 
-Stdlib only (Python 3.8+). It never connects to a database. The report is `report.html` by default: one self-contained file (no external CSS/JS), with severity filters, collapsible SQL and collapsible finding groups (groups with more than 10 findings start collapsed; a collapsed group is listed once, in the findings table, and its cards appear below when expanded; Expand all / Collapse all at the top; finding ids anywhere in the report link to their card, and links and the browser's find-in-page open a collapsed group), that can be emailed as is. `--format md` writes `report.md`; `render.py` takes the same option. Run it with `python3 -I` when the
+Stdlib only (Python 3.8+). It never connects to a database. The report is `report.html` by default: one self-contained file (no external CSS/JS), with severity filters, collapsible SQL and collapsible finding groups (groups with more than 10 findings start collapsed; a collapsed group is listed once, in the findings table, and its cards appear below when expanded; Expand all / Collapse all at the top; finding ids anywhere in the report link to their card, and links and the browser's find-in-page open a collapsed group), that can be emailed as is. An "Environment" section (collapsed) summarizes the server: engine,
+database size, largest tables, object counts, column types, extensions and connections at collection
+time. `--format md` writes `report.md`; `render.py` takes the same option. Run it with `python3 -I` when the
 bundle came from outside.
 
 For a quick live check without a bundle, run the standalone queries in `scripts/checks/`:
@@ -268,18 +301,19 @@ Moving from minimal to ideal later works the same way: the ideal set's rebuilds 
 | `no-primary-key` | schema | [primary-keys.md](primary-keys.md) |
 | `invalid-index` | schema | [index-design.md](index-design.md) |
 | `hash-on-range-type` | schema → workload when range filters/ORDER BY on the column are seen. A leading HASH date/time column becomes a range column: `(col DESC)` in the minimal set, with an A1 bucket prefix on the primary key's hash in the ideal set; behind other HASH columns it moves to the range part (same in both). A HASH PK keeps its key and gets a secondary range index; reshaping the PK itself is a manual option | [hotspots.md](hotspots.md), [sharding.md](sharding.md) |
-| `monotonic-range-key` | schema (identity, sequence, `now()` default, or timestamp-like name). Minimal set: no change (the write tail is accepted). Ideal set: A1 bucket prefix rebuild `((yb_hash_code(<pk>) % N) ASC, col …) SPLIT AT VALUES ((1), …)`, hashing the primary key (a unique index hashes the column, its own key), or HASH for a primary key (table rewrite) | [hotspots.md](hotspots.md) |
+| `monotonic-range-key` | schema (identity, sequence, `now()` default, or timestamp-like name) → workload with write rates: severity from the table's insert rate (inserts + updates for a modified/updated-time column): ≥ 100 rows/s high, ≥ 1 medium, below that low, and then no change in either set (one tablet leader absorbs the tail). Minimal set: no change (the write tail is accepted). Ideal set: A1 bucket prefix rebuild `((yb_hash_code(<pk>) % N) ASC, col …) SPLIT AT VALUES ((1), …)`, hashing the primary key (a unique index hashes the column, its own key), or HASH for a primary key (table rewrite) | [hotspots.md](hotspots.md) |
 | `low-cardinality-hash` | stats (n_distinct ≤ 64) or schema (boolean/enum); a HASH-led `smallint` without stats is a low-confidence candidate. Not raised when the HASH columns are the whole key of the PK or a unique index (one hash value per row), when the estimated distinct count is at least half the rows (unique in practice), or for tables under 1,000 rows. Replacement: `(col ASC)` + `SPLIT AT VALUES`. When the next key column grows with inserts (monotonic, or any timestamp such as a deadline, with a confirm question), the replacement adds an A1 bucket on the primary key inside each value, in both change sets (the index is rebuilt either way): `(flag ASC, (yb_hash_code(id) % 3) ASC, ts ASC)`. The primary key differs per row; a timestamp repeats for rows inserted in one transaction. A unique index, or a table without a plain primary key, hashes the timestamp instead. No `SPLIT AT VALUES`: auto-split divides the index at the (value, bucket) boundaries, after which each bucket's writes go to their own tablet. The no-bucket variant stays as a manual alternative | [low-cardinality.md](low-cardinality.md) |
 | `null-heavy-hash`, `skewed-hash` | stats (null_frac, MCV freq) | [partial-indexes.md](partial-indexes.md) |
-| `range-hot-tails` | schema/stats: low-cardinality or skewed (one value ≥ 30% of rows) leading range column followed by a monotonic column (identity, sequence, `now()` default, or a created/modified/updated/`_date` name, snake_case or camelCase), or by a range PK suffix. Manual options: a bucket on the primary key inside each value, dropping the monotonic column, or (skewed) HASH on the leading column | [low-cardinality.md](low-cardinality.md) |
+| `range-hot-tails` | schema/stats: low-cardinality or skewed (one value ≥ 30% of rows) leading range column followed by a monotonic column (identity, sequence, `now()` default, or a created/modified/updated/`_date` name, snake_case or camelCase), or by a range PK suffix. With write rates, severity follows them like `monotonic-range-key`, and below 1 row/s no options are offered. Manual options: a bucket on the primary key inside each value, dropping the monotonic column, or (skewed) HASH on the leading column | [low-cardinality.md](low-cardinality.md) |
 | `range-single-tablet` | stats: range-sharded, 1 tablet, ≥ 100k rows. Offers a pre-split rebuild (`SPLIT AT VALUES`) and swap, or `yb-admin split_tablet` for a PK / unique index. When the stats can't give the split points, it includes a query that computes them, plus a rebuild template | [low-cardinality.md](low-cardinality.md) |
 | `partial-keyed-on-predicate` | schema (stats: `null_frac` for `IS NULL`). The predicate pins the leading key column to one value (`= const`, `IS NULL`/`TRUE`/`FALSE`; not `= ANY (...)` or under OR). With more key columns: the rebuild drops the pinned ones, or the index is dropped when another index already serves that key. Key only the pinned column: option A drops it (first choice for soft-delete columns or when most rows match), option B re-keys it on the primary key (same rows, spread across tablets; first choice for a minority set like open rows), option C (`IS NULL` only) indexes `col IS NOT NULL` instead. Other sharding rules skip these indexes, so each gets one finding | [partial-indexes.md](partial-indexes.md) |
 | `partial-index-parameterized` | workload, **low confidence** (see limits) | [partial-indexes.md](partial-indexes.md) |
-| `redundant-index` | schema | [index-design.md](index-design.md#redundant-indexes) |
+| `redundant-index` | schema. States what the drop frees (size) and the table's write rate; high when the table takes ≥ 100 writes/s | [index-design.md](index-design.md#redundant-indexes) |
 | `pk-range-twin` | schema → workload: a secondary index on exactly the PK columns, range-sharded where the PK is HASH (`(tenant_id, id) HASH` PK + `(tenant_id ASC, id ASC)` index). Every row is written twice. If every statement on those columns binds the full key, drop the index (`drop`). Otherwise reshape the PK and drop the index (`rewrite`, full table rewrite): the leading column is decided like any proposal (stats, then existing indexes other than these twins): low-cardinality → `(tenant_id ASC, id ASC)`, high-cardinality → `(tenant_id HASH, id ASC)`, which serves both access paths. Other indexes the new PK covers are dropped with it; an index dropped as redundant *because of the twin* keeps its drop only if the new PK covers it too. Manual when FKs reference the PK, the table is partitioned, or another finding also reshapes that PK. Notes a per-tenant insert tail when the second column is monotonic | [index-design.md](index-design.md#redundant-indexes) |
-| `unused-index` | workload (per table; `info` unless all nodes collected) | [index-design.md](index-design.md) |
+| `unused-index` | workload (per table; `info` unless all nodes collected). Lists each index's size and the table's write rate | [index-design.md](index-design.md) |
+| `table-full-scans` | workload, PostgreSQL counters (`seq_scan`, `seq_tup_read`; YugabyteDB doesn't maintain them, `scan-heavy-statement` covers it there): ≥ 50 full scans averaging ≥ 1,000 rows, on a table of ≥ 1,000 rows. Links to the statement findings on that table that propose an index; works without statements too | [index-design.md](index-design.md) |
 | `fk-without-index`, `fk-type-mismatch` | schema/stats | [foreign-keys.md](foreign-keys.md) |
-| `int-sequence` | schema | [hotspots.md](hotspots.md) |
+| `int-sequence` | schema → stats with the sequence's last value: ≥ 80% of the type's range used is high, ≥ 50% medium; with the table's insert rate, the days left (under a year: high) | [hotspots.md](hotspots.md) |
 | `multi-column-gin` | schema | [index-design.md](index-design.md) |
 | `scan-heavy-statement` | workload (`docdb_rows_scanned` ≥ 50× rows returned and ≥ 100 per call). Shows the statement. Links to the statement finding that proposes the fix; otherwise says why it reads that much: a small table (low severity, no change), what the best index leaves to filtering (casts, NOT IN / !=, JSON fields, OR, LIKE), IN lists ahead of ORDER BY … LIMIT, or an aggregate | [index-design.md](index-design.md) |
 | `statement-no-index` | workload: a statement's equality/range conditions match no leading PK or index column (full scan). Names an index that would serve if a leading column such as `tenant_id` were added to the query. Low-cardinality filters alone get no index unless the table has ≥ 100k rows and one call would read ≤ 10% of it (1/distinct per column) | [index-design.md](index-design.md) |
@@ -325,12 +359,12 @@ single-value `=` before `IN (...)` lists; then query order. When folding duplica
 columns count in any order within the key prefix: `(a, b, c)` serves `WHERE b = $1 AND a = $2`.
 Because that order is free, a proposal whose equality columns contain every key column of an
 existing secondary index starts with that index's key (the longest such index), so it supersedes
-it: `(tenant_id, loggedin_session_id)` existing + `tenant_id, campaign_id, loggedin_session_id,
-event` bound → `(tenant_id, loggedin_session_id, campaign_id, event, ...)`, and the old index is
-dropped. Statements are grouped into one proposal only when they bind the same equality columns,
-so a statement that binds `agent_id` instead of `loggedin_session_id` gets its own index.
+it: `(tenant_id, session_id)` existing + `tenant_id, region_id, session_id, status` bound →
+`(tenant_id, session_id, region_id, status, ...)`, and the old index is dropped. Statements are
+grouped into one proposal only when they bind the same equality columns, so a statement that binds
+`user_id` instead of `session_id` gets its own index.
 A proposal whose leading key columns are exactly the columns of a HASH primary key (for example
-`(tenant_id ASC, lob_id DESC)` for `PRIMARY KEY ((tenant_id, lob_id) HASH)`) would be a range twin of
+`(tenant_id ASC, account_id DESC)` for `PRIMARY KEY ((tenant_id, account_id) HASH)`) would be a range twin of
 the PK: the finding reshapes the PK to that shape instead (`rewrite` phase; the PK holds every
 column, so no INCLUDE is needed), unless FKs reference the PK, the table is partitioned or another
 finding already changes that PK, in which case it keeps the index and says why. `hash-on-range-type`
@@ -380,6 +414,18 @@ largest partition, rows = the partitions' sum. Recommendations say when a statis
 partitions. `missing-statistics` lists parents without inherited stats and adds `ANALYZE <parent>`
 to the `prepare` phase.
 
+**Workload rates.** Write rates (rows/s per table, all nodes summed) come from
+`pg_stat_user_tables` (`n_tup_ins/upd/del`) where the server maintains them (PostgreSQL), else from
+the rows `INSERT` / `UPDATE` / `DELETE` statements affected in `pg_stat_statements` (YugabyteDB keeps
+the table counters at 0). They need a known window of at least an hour: since `stats_reset` for the
+table counters, since `pg_stat_statements_info.stats_reset` for statements, and on YugabyteDB, which
+keeps both in memory, since the server started. PostgreSQL keeps its counters across restarts, so
+without a reset there is no window: run `pg_stat_reset()` and `pg_stat_statements_reset()`, let a
+representative period pass, and collect. Each finding names its source and window; without rates
+(the bundle warnings say why) severities stay schema-based. The report's Environment section lists
+the busiest tables. Sizes order findings within a rule (largest first) and appear in drop
+recommendations; a single-tablet index of 1 GB or more is medium.
+
 ### Known limits
 
 - **Literals vs bind parameters are indistinguishable.** `pg_stat_statements` normalizes
@@ -402,6 +448,11 @@ to the `prepare` phase.
 - **A timestamp after a low-cardinality key column is assumed to grow with inserts** (deadlines
   and due dates usually are `now()` plus an interval), so it gets a bucket inside each value. The
   finding asks to confirm; when it doesn't grow, use the no-bucket alternative.
+- **Rates are averages over the window.** A batch job concentrated in an hour is diluted over a
+  week-long window; a peak-hour hot spot can look quiet. Collect after a reset over a
+  representative period, or read the rate as a lower bound for peaks.
+- **Statement-derived write rates** count only statements that start with `INSERT INTO`, `UPDATE` or
+  `DELETE FROM` (writes inside functions, or in CTEs, are missed).
 - **Expression keys** get no column statistics, so only type-based checks apply.
 - **Reversed indexes** (`a DESC` vs `a ASC`) are conservatively not reported as redundant.
 

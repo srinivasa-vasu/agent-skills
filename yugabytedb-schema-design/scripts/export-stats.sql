@@ -1,9 +1,12 @@
 /*
  * Export schema catalog + optimizer statistics as one JSON document (stats.json).
- * Run once per database, against any one node:
+ * Works on YugabyteDB (YSQL) and PostgreSQL. Run once per database, against any one node
+ * (PostgreSQL: the primary):
  *
  *   ysqlsh -h <host> -d <db> -X -q -f export-stats.sql -o stats.json
- *   ysqlsh ... -v values_mode=none -f export-stats.sql -o stats.json
+ *   psql   -h <host> -d <db> -X -q -f export-stats.sql -o stats.json
+ *   ... -v values_mode=none ...   no pg_stats sample values
+ *   ... -v sizes=off ...          skip table/index/database sizes (on very large schemas)
  *
  * values_mode controls whether pg_stats sample values (most_common_vals) are exported:
  *   lowcard (default) only for columns whose MCV list covers every value (≤ 64 values,
@@ -12,19 +15,73 @@
  *   all               every column (may contain customer data)
  * histogram_bounds are never exported. Table rows are never read.
  *
- * Read-only: catalog views, pg_stats and yb_table_properties() only.
- * index/table usage counters are per node: collect them with export-usage.sql on every node.
+ * Read-only: catalog views, pg_stats, size functions and (YugabyteDB) yb_table_properties() /
+ * yb_servers(). Index/table usage counters, pg_stat_statements and activity are per node: collect
+ * them with export-usage.sql on every node.
  */
 \set ON_ERROR_STOP on
 \if :{?values_mode}
 \else
   \set values_mode lowcard
 \endif
+\if :{?sizes}
+\else
+  \set sizes on
+\endif
 \pset format unaligned
 \pset tuples_only on
 \pset pager off
 SET default_transaction_read_only = on;
 SET statement_timeout = '300s';
+
+-- YugabyteDB or PostgreSQL. The YugabyteDB-only expressions are swapped in as text, so PostgreSQL
+-- never parses a call to a function it doesn't have.
+SELECT to_regproc('yb_servers') IS NOT NULL AS is_yb \gset
+\if :is_yb
+\set engine yugabytedb
+\set yb_node_count '(SELECT count(*) FROM yb_servers())'
+\set yb_placements '(SELECT jsonb_agg(DISTINCT cloud || ''.'' || region || ''.'' || zone) FROM yb_servers())'
+\set yb_table_props '(SELECT to_jsonb(p) FROM yb_table_properties(r.oid) p)'
+\set yb_index_props '(SELECT to_jsonb(p) FROM yb_table_properties(x.indexrelid) p)'
+\else
+\set engine postgresql
+\set yb_node_count 1
+\set yb_placements 'NULL::jsonb'
+\set yb_table_props 'NULL::jsonb'
+\set yb_index_props 'NULL::jsonb'
+\endif
+
+-- Sizes (bytes) of every table and index, and of every database. Guarded: if a size function is
+-- unsupported (pg_database_size on YugabyteDB) or too slow, that section is null and the export
+-- continues. YugabyteDB sizes are tablet-leader estimates (multiply by the replication factor for
+-- the cluster footprint); colocated tables report NULL.
+\set rel_sizes null
+\set db_sizes null
+\if :sizes
+\set ON_ERROR_STOP off
+SELECT COALESCE(jsonb_agg(jsonb_build_object(
+         'oid', c.oid, 'schema', n.nspname, 'name', c.relname, 'relkind', c.relkind,
+         -- pg_table_size, not pg_relation_size: on YugabyteDB the latter is always 0 (a primary key,
+         -- stored inside its table, reports NULL)
+         'bytes', pg_table_size(c.oid),
+         'indexes_bytes', CASE WHEN c.relkind IN ('r', 'm', 'p') THEN pg_indexes_size(c.oid) END,
+         'total_bytes', CASE WHEN c.relkind IN ('r', 'm', 'p') THEN pg_total_relation_size(c.oid) END)), '[]') AS rel_sizes
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r', 'm', 'p', 'i', 'I')
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_(toast|temp_)' \gset
+\if :ERROR
+\set rel_sizes null
+\endif
+\if :is_yb
+\else
+SELECT COALESCE(jsonb_agg(jsonb_build_object('database', datname, 'bytes', pg_database_size(oid))), '[]') AS db_sizes
+FROM pg_database WHERE NOT datistemplate AND has_database_privilege(oid, 'CONNECT') \gset
+\if :ERROR
+\set db_sizes null
+\endif
+\endif
+\set ON_ERROR_STOP on
+\endif
 
 -- pg_partman template tables (part_config.template_table): structure-only tables with no data
 -- and usually no PK. Exported so the analyzer can leave them out of the review.
@@ -68,9 +125,10 @@ SELECT jsonb_build_object(
     'database',      current_database(),
     'dbid',          (SELECT oid FROM pg_database WHERE datname = current_database()),
     'version',       version(),
+    'engine',        :'engine',
     'values_mode',   :'values_mode',
-    'node_count',    (SELECT count(*) FROM yb_servers()),
-    'placements',    (SELECT jsonb_agg(DISTINCT cloud || '.' || region || '.' || zone) FROM yb_servers()),
+    'node_count',    :yb_node_count,
+    'placements',    :yb_placements,
     'partman_templates', :'partman_templates'::jsonb,
     'settings',      (SELECT jsonb_object_agg(name, setting) FROM pg_settings
                       WHERE name IN ('server_version', 'yb_use_hash_splitting_by_default',
@@ -101,8 +159,7 @@ SELECT jsonb_build_object(
       'partition_key', CASE WHEN r.relkind = 'p' THEN pg_get_partkeydef(r.oid) END,
       'last_analyze', (SELECT greatest(s.last_analyze, s.last_autoanalyze)
                        FROM pg_stat_user_tables s WHERE s.relid = r.oid),
-      'yb',           CASE WHEN r.relkind IN ('r', 'm')
-                           THEN (SELECT to_jsonb(p) FROM yb_table_properties(r.oid) p) END,
+      'yb',           CASE WHEN r.relkind IN ('r', 'm') THEN :yb_table_props END,
       'columns', (SELECT jsonb_agg(jsonb_build_object(
           'attnum',    a.attnum,
           'name',      a.attname,
@@ -139,8 +196,7 @@ SELECT jsonb_build_object(
       'nkey',               x.indnkeyatts,
       'predicate',          pg_get_expr(x.indpred, x.indrelid),
       -- PK: yb_table_properties(<pk index>) is all NULL; the table row holds its tablets
-      'yb',                 CASE WHEN NOT x.indisprimary AND x.index_relkind = 'i'
-                                 THEN (SELECT to_jsonb(p) FROM yb_table_properties(x.indexrelid) p) END,
+      'yb',                 CASE WHEN NOT x.indisprimary AND x.index_relkind = 'i' THEN :yb_index_props END,
       'columns', (SELECT jsonb_agg(jsonb_build_object(
           'expr',        pg_get_indexdef(x.indexrelid, k.ord::int, true),
           'attnum',      k.attnum,
@@ -184,6 +240,8 @@ SELECT jsonb_build_object(
       'type',      format_type(s.seqtypid, NULL),
       'cache',     s.seqcache,
       'increment', s.seqincrement,
+      'last_value', (SELECT ps.last_value FROM pg_sequences ps
+                     WHERE ps.schemaname = n.nspname AND ps.sequencename = c.relname),
       'owned_by',  (SELECT format('%s.%I', d.refobjid::regclass, a.attname)
                     FROM pg_depend d
                     JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid
@@ -192,6 +250,48 @@ SELECT jsonb_build_object(
     )), '[]')
     FROM pg_sequence s JOIN pg_class c ON c.oid = s.seqrelid
     JOIN pg_namespace n ON n.oid = c.relnamespace),
+
+  'environment', jsonb_build_object(
+    'extensions', (SELECT COALESCE(jsonb_agg(jsonb_build_object('name', extname, 'version', extversion)
+                                             ORDER BY extname), '[]') FROM pg_extension),
+    'settings',   (SELECT COALESCE(jsonb_agg(jsonb_build_object('name', name, 'setting', setting,
+                                             'unit', unit, 'source', source) ORDER BY name), '[]')
+                   FROM pg_settings),
+    'database_sizes', :'db_sizes'::jsonb,
+    'relation_sizes', :'rel_sizes'::jsonb,
+    -- the user's objects only: extension members (pg_stat_statements' views and functions) are left out
+    'object_counts', (SELECT COALESCE(jsonb_agg(o), '[]') FROM (
+        SELECT n.nspname AS schema, c.relkind::text AS kind, count(*) AS objects
+        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_(toast|temp_)'
+          AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass
+                          AND d.objid = c.oid AND d.deptype = 'e')
+        GROUP BY 1, 2
+        UNION ALL
+        SELECT n.nspname, 'function:' || l.lanname, count(*)
+        FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace JOIN pg_language l ON l.oid = p.prolang
+        WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+          AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass
+                          AND d.objid = p.oid AND d.deptype = 'e')
+        GROUP BY 1, 2
+        UNION ALL
+        SELECT n.nspname, 'trigger', count(*)
+        FROM pg_trigger tg JOIN pg_class c ON c.oid = tg.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE NOT tg.tgisinternal AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+        GROUP BY 1, 2) o),
+    -- column types of the user's tables (domains and arrays resolved to their base type name)
+    'data_types', (SELECT COALESCE(jsonb_agg(dt), '[]') FROM (
+        SELECT format_type(CASE WHEN ty.typtype = 'd' THEN ty.typbasetype ELSE ty.oid END, NULL) AS data_type,
+               count(*) AS columns
+        FROM pg_attribute a
+        JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+        JOIN pg_type ty ON ty.oid = a.atttypid
+        WHERE c.relkind IN ('r', 'p', 'm', 'f') AND a.attnum > 0 AND NOT a.attisdropped
+          AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_(toast|temp_)'
+          AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass
+                          AND d.objid = c.oid AND d.deptype = 'e')
+        GROUP BY 1 ORDER BY 2 DESC) dt)
+  ),
 
   'column_stats', (SELECT COALESCE(jsonb_agg(jsonb_build_object(
       'schema',            s.schemaname,

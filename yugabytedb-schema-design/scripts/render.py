@@ -322,6 +322,7 @@ RULE_LABELS = {
     "int-sequence": "INT sequence-backed columns",
     "multi-column-gin": "Multi-column GIN indexes",
     "scan-heavy-statement": "Scan-heavy statements",
+    "table-full-scans": "Tables read in full repeatedly",
     "statement-no-index": "Statements without a usable index",
     "hash-key-partly-bound": "Statements binding part of a HASH key",
     "range-on-hash-column": "Range filters or sorts on HASH columns",
@@ -359,14 +360,20 @@ PHASE_LABEL = {"prepare": "prepare", "create": "create", "workload": "workload (
                "manual": "manual (commented out in the change set)"}
 
 
+def def_label(data, key, label):
+    """"Covered by" -> "Covered by the primary key" when that definition is a primary key."""
+    return f"{label} the primary key" if label == "Covered by" and data.get(key + "_label") else \
+        (f"{label} (primary key)" if data.get(key + "_label") else label)
+
+
 def current_section(data):
     """The index definitions a finding is about, as they exist now (pg_get_indexdef: SPLIT clauses
     are not included)."""
     if data.get("redundant"):
-        return ["**Current:**\n", "```sql\n" + data["redundant"] + ";\n```\n",
-                "**Covered by:**\n", "```sql\n" + data["covered_by"] + ";\n```\n"]
+        return [f"**{def_label(data, 'redundant', 'Current')}:**\n", "```sql\n" + data["redundant"] + ";\n```\n",
+                f"**{def_label(data, 'covered_by', 'Covered by')}:**\n", "```sql\n" + data["covered_by"] + ";\n```\n"]
     if data.get("definition"):
-        return ["**Current:**\n", "```sql\n" + data["definition"] + ";\n```\n"]
+        return [f"**{def_label(data, 'definition', 'Current')}:**\n", "```sql\n" + data["definition"] + ";\n```\n"]
     if data.get("indexes"):
         return ["**Current:**\n", "```sql\n" + "\n".join(d + ";" for d in data["indexes"]) + "\n```\n"]
     return []
@@ -459,6 +466,14 @@ def render_report(doc, findings, accepted_only):
          f"- Tables: {doc.get('table_count')}, indexes: {doc.get('index_count')}  ",
          f"- Statements: {doc.get('statement_count', 0)} ({doc.get('statement_source') or 'none'})  \n"
          f"- Usage files: {doc.get('usage_file_count', 0)}\n"]
+    env = doc.get("environment")
+    if env:
+        rows, tables = environment_rows(env)
+        L.append("## Environment\n")
+        L += [f"- **{k}:** {v}" for k, v in rows] + [""]
+        if tables:
+            L.append("| Largest tables | total size | of which indexes |\n|---|---|---|")
+            L += [f"| `{t}` | {tot} | {ix} |" for t, tot, ix in tables] + [""]
     if doc.get("warnings"):
         L.append("## Bundle warnings\n")
         L += [f"- {x}" for x in doc["warnings"]]
@@ -596,6 +611,7 @@ table.stmts td.q code { display: block; white-space: pre-wrap; overflow-wrap: an
 .phases { margin: 4px 0; padding-left: 20px; } .phases li { margin: 2px 0; }
 .ph { font: 12px ui-monospace, Menlo, monospace; background: var(--code); border-radius: 4px; padding: 1px 6px; }
 details > summary { cursor: pointer; font-weight: 600; margin: 10px 0 4px; }
+details.env > summary { font-size: 20px; margin-top: 24px; }
 ul.check { list-style: none; padding-left: 4px; } ul.check li::before { content: "[ ] "; color: var(--muted);
            font-family: ui-monospace, Menlo, monospace; }
 .warn li { margin: 3px 0; }
@@ -712,6 +728,41 @@ def _changes_html(actions):
     return H
 
 
+def human_bytes(n):
+    if n is None:
+        return "n/a"
+    for unit in ("B", "kB", "MB", "GB", "TB"):
+        if abs(n) < 1024 or unit == "TB":
+            return f"{n:,.0f} {unit}" if unit == "B" else f"{n:,.1f} {unit}"
+        n /= 1024
+
+
+def environment_rows(env):
+    """[(label, value)] summary lines and [(table, total, indexes)] of the largest tables."""
+    rows = [("Engine", env.get("engine") or "unknown")]
+    if env.get("database_bytes") is not None:
+        rows.append(("Database size", human_bytes(env["database_bytes"])
+                     + (" (sum of table and index sizes; tablet-leader estimates)" if env.get("database_bytes_estimated") else "")))
+    if env.get("object_counts"):
+        rows.append(("Objects", ", ".join(f"{v:,} {k}" for k, v in env["object_counts"].items())))
+    if env.get("data_types"):
+        rows.append(("Column types", ", ".join(f"{d['data_type']} ({d['columns']:,})" for d in env["data_types"])))
+    if env.get("extensions"):
+        rows.append(("Extensions", ", ".join(f"{e['name']} {e['version']}" for e in env["extensions"])))
+    if env.get("busiest_tables"):
+        rows.append(("Busiest tables (rows written per second)", ", ".join(
+            f"{b['table']} {b['writes_per_s']:,.3g}" for b in env["busiest_tables"])
+            + f" ({env['busiest_tables'][0]['source']})"))
+    if env.get("connections"):
+        rows.append(("Connections at collection (all nodes)",
+                     ", ".join(f"{v:,} {k}" for k, v in sorted(env["connections"].items(), key=lambda x: -x[1]))))
+    if env.get("stats_reset"):
+        rows.append(("Statistics since", ", ".join(env["stats_reset"])))
+    tables = [(t["table"], human_bytes(t["total_bytes"]), human_bytes(t.get("indexes_bytes")))
+              for t in env.get("largest_tables") or []]
+    return rows, tables
+
+
 def short_version(v):
     """'PostgreSQL 15.12-YB-2026.1.2.0-b0 on aarch64-...' -> 'YugabyteDB 2026.1.2.0-b0 (PG 15.12)'."""
     m = re.search(r"PostgreSQL (\d+(?:\.\d+)*)-YB-(\S+)", v or "")
@@ -773,6 +824,18 @@ def render_report_html(doc, findings, accepted_only):
                      + "".join(f"<td>{c[s] or ''}</td>" for s in SEV_ORDER) + "</tr>")
         H.append("</table>")
 
+    env = doc.get("environment")
+    if env:
+        rows, tables = environment_rows(env)
+        H.append('<details class="env"><summary>Environment</summary><ul class="warn">')
+        H += [f"<li><b>{html.escape(k)}:</b> {html.escape(str(v))}</li>" for k, v in rows]
+        H.append("</ul>")
+        if tables:
+            H.append('<table class="stmts"><tr><th>Largest tables</th><th>total size</th><th>of which indexes</th></tr>')
+            H += [f'<tr><td><code>{html.escape(t)}</code></td><td class="n">{tot}</td><td class="n">{ix}</td></tr>'
+                  for t, tot, ix in tables]
+            H.append("</table>")
+        H.append("</details>")
     if doc.get("warnings"):
         H.append('<h2>Bundle warnings</h2><ul class="warn">')
         H += [f"<li>{_h(w)}</li>" for w in doc["warnings"]]
@@ -821,10 +884,13 @@ def render_report_html(doc, findings, accepted_only):
         if f.get("review_note"):
             H.append(f"<p><b>Review note:</b> {_h(f['review_note'])}</p>")
         if d.get("redundant"):
-            H.append('<div class="label">Current</div><pre><code>' + html.escape(d["redundant"] + ";") + "</code></pre>")
-            H.append('<div class="label">Covered by</div><pre><code>' + html.escape(d["covered_by"] + ";") + "</code></pre>")
+            H.append(f'<div class="label">{def_label(d, "redundant", "Current")}</div><pre><code>'
+                     + html.escape(d["redundant"] + ";") + "</code></pre>")
+            H.append(f'<div class="label">{def_label(d, "covered_by", "Covered by")}</div><pre><code>'
+                     + html.escape(d["covered_by"] + ";") + "</code></pre>")
         elif d.get("definition"):
-            H.append('<div class="label">Current</div><pre><code>' + html.escape(d["definition"] + ";") + "</code></pre>")
+            H.append(f'<div class="label">{def_label(d, "definition", "Current")}</div><pre><code>'
+                     + html.escape(d["definition"] + ";") + "</code></pre>")
         elif d.get("indexes"):
             H.append('<div class="label">Current</div><pre><code>'
                      + html.escape("\n".join(x + ";" for x in d["indexes"])) + "</code></pre>")
@@ -916,7 +982,7 @@ def render_all(doc, out, accepted_only=False, fmt="html"):
     for name, make in files:
         with open(os.path.join(out, name), "w", encoding="utf-8") as fh:
             fh.write(make())
-    # single-set files from earlier versions: remove them, so nobody runs a stale set by habit
+    # a single changes.sql / rollback.sql written by this tool: remove it, so nobody runs a stale set
     for old in ("changes.sql", "rollback.sql"):
         path = os.path.join(out, old)
         if os.path.exists(path):

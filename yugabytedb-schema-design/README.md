@@ -30,14 +30,18 @@ This skill activates when a user:
 - Mentions keywords like *"YSQL schema"*, *"tablet hotspot"*, *"sharding key"*
 - Reports that their **YugabyteDB writes are slow or skewed**
 - Wants an existing database **reviewed or audited**, live or from a schema dump, pg_stats export or `statements.json`
+- Plans a **migration from PostgreSQL** and wants to know how the schema and workload will behave on YugabyteDB
 
 ## Review Mode
 
 Review an existing database with read-only scripts and an offline analyzer:
 
 ```bash
-# live: collect a bundle (schema dump, catalog + pg_stats, per-node usage and pg_stat_statements)
+# live: collect a bundle from YugabyteDB or PostgreSQL (engine detected on connect): catalog,
+# pg_stats, sizes, settings, extensions, and per node the complete pg_stat_statements, table/index
+# usage and activity. --schema-dump adds schema.sql (off by default)
 scripts/collect.sh -h <host> -d <db> -U <readonly_user> -o bundle [--sslrootcert ca.crt]
+scripts/collect.sh -h <host> -p 5432 -d <db> -U <readonly_user> -o bundle   # PostgreSQL source
 
 # offline: analyze a bundle (no DB connection; stdlib Python 3.8+)
 python3 scripts/analyze.py bundle      # -> bundle/review/findings.json, report.html,
@@ -58,9 +62,9 @@ ysqlsh -d <db> -v phase=create -f bundle/review/changes-minimal.sql   # prepare 
 Checks include HASH-sharded date/time key columns, redundant and unused indexes, range "twins" of a
 HASH primary key, low-cardinality, NULL-heavy or skewed HASH keys, monotonic range keys, per-value write tails, single-tablet range
 indexes, partial indexes keyed on their own predicate column, other partial-index pitfalls, missing or mistyped FK indexes, tables without a PK,
-scan-heavy statements, and statements whose filters no index serves (no leading index column,
+scan-heavy statements, tables read in full repeatedly, nearly exhausted INT sequences, and statements whose filters no index serves (no leading index column,
 part of a HASH key bound, range or sort on a HASH column, or a partly used index), weighted by
-calls, total and mean time. Each finding carries an evidence level (schema / stats / workload). The
+calls, total and mean time. Measured write rates set hot-spot severity (a quiet table's write tail needs no change), and sizes show what each drop frees. Each finding carries an evidence level (schema / stats / workload). The
 analyzer never runs DDL. Every change in the report is written to two change sets, each phased
 (prepare → create → workload → drop → rewrite), idempotent and with a matching rollback:
 `changes-minimal.sql` fixes access paths and waste, and `changes-ideal.sql` also removes write

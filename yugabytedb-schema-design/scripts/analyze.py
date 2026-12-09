@@ -30,6 +30,7 @@ Each finding carries an evidence level:
 """
 
 import argparse
+import datetime
 import glob
 import hashlib
 import json
@@ -48,6 +49,11 @@ LARGE_TABLE = 1_000_000     # reltuples considered large
 PRESPLIT_ROWS = 100_000     # range index on one tablet above this many rows -> pre-split
 SCAN_RATIO = 50             # docdb_rows_scanned / rows returned
 SCAN_PER_CALL = 100         # and at least this many DocDB rows scanned per call
+ACTIVITY_MIN_WINDOW_S = 3600   # usage counters must cover at least this long to give rates
+HOT_WRITES = 100            # rows/s into a table: a single write tail is a real hot spot
+WARM_WRITES = 1             # rows/s below which one tablet leader absorbs the tail easily
+FULL_SCANS_MIN = 50         # full scans of a table worth a finding ...
+FULL_SCAN_ROWS = 1_000      # ... reading at least this many rows each on average
 SLOW_MEAN_MS = 20           # statement mean time worth an index review
 HEAVY_SHARE = 0.05          # statement's share of all statement time worth an index review
 SMALL_TABLE = 1_000         # known row count below this: a full scan is cheap
@@ -106,6 +112,38 @@ def qi(name):
     if re.fullmatch(r"[a-z_][a-z0-9_$]*", name):
         return name
     return '"' + name.replace('"', '""') + '"'
+
+
+WRITE_STMT_RE = re.compile(r'^\s*(INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+(?:ONLY\s+)?((?:"[^"]+"|\w+)(?:\.(?:"[^"]+"|\w+))?)',
+                           re.I)
+
+
+def parse_ts(v):
+    """An ISO timestamp from the exports (with offset) -> aware datetime, or None."""
+    if not v:
+        return None
+    s = str(v).strip().replace(" ", "T", 1)
+    s = re.sub(r"([+-]\d\d)$", r"\1:00", s)                    # +05 -> +05:00
+    s = re.sub(r"\.(\d+)", lambda m: "." + (m.group(1) + "000000")[:6], s)   # exactly microseconds
+    try:
+        return datetime.datetime.fromisoformat(s)
+    except ValueError:
+        return None
+
+
+def fmt_rate(r):
+    if r == 0:
+        return "0"
+    return f"{r:,.0f}" if r >= 10 else (f"{r:.1f}" if r >= 0.1 else f"{r:.3f}")
+
+
+def fmt_bytes(n):
+    if n is None:
+        return "n/a"
+    for unit in ("B", "kB", "MB", "GB", "TB"):
+        if abs(n) < 1024 or unit == "TB":
+            return f"{n:,.0f} {unit}" if unit == "B" else f"{n:,.1f} {unit}"
+        n /= 1024
 
 
 def ql(value):
@@ -168,6 +206,15 @@ class Bundle:
             self.from_schema = False
             if not self.stats or self.stats.get("format") != "yb-schema-review/stats/v1":
                 sys.exit("stats.json is not a yb-schema-review/stats/v1 export.")
+            if self.stats["meta"].get("engine") == "postgresql":
+                n = pg_to_yb(self.stats, hash_default=not self.range_default)
+                self.warnings.append(
+                    f"PostgreSQL source: the review describes this schema as it would behave on YugabyteDB. "
+                    f"{n} B-tree index/primary keys were read as YugabyteDB creates them from the same DDL: "
+                    + ("first key column HASH unless the DDL orders it (DESC), the rest range"
+                       if not self.range_default else "range (ASC), as with --range-default")
+                    + ". Pass --range-default if the target cluster runs with yb_use_hash_splitting_by_default "
+                      "= off. Apply the change sets to the YugabyteDB target (or fold them into the migrated DDL).")
 
         for f in sorted(glob.glob(os.path.join(self.path, "usage", "*.json"))):
             d = self._read_json(f)
@@ -270,6 +317,25 @@ def merge_statements(raw, dbid, warnings, dbname=None):
 
 # --------------------------------------------------------------------------- model
 
+def pg_to_yb(stats, hash_default=True):
+    """Read a PostgreSQL catalog as the YugabyteDB schema its DDL creates: a B-tree index becomes an
+    LSM index whose first key column is HASH (YugabyteDB's default for a column without ASC/DESC;
+    the catalog can't tell an explicit ASC from the default, so only DESC stays range), the rest
+    range. hash_default=False: every key column range (yb_use_hash_splitting_by_default = off).
+    -> number of indexes converted."""
+    n = 0
+    for i in stats.get("indexes", []):
+        if i.get("am") != "btree":
+            continue
+        i["am"] = "lsm"
+        keys = [c for c in i["columns"] if c.get("key")]
+        if hash_default and keys and keys[0].get("opt") != "DESC":
+            keys[0]["opt"] = "HASH"
+            keys[0]["nulls_first"] = None
+        n += 1
+    return n
+
+
 def partman_templates(st):
     """pg_partman template tables -> {table oid: reason}. They hold no data and normally have no
     PK; the parent and its partitions carry the real definition. Listed by part_config (live
@@ -343,6 +409,92 @@ class Model:
         self.buckets = min(12, max(3, self.node_count or 3))
         self.cbo_on = (self.meta.get("settings") or {}).get("yb_enable_cbo") == "on" or \
             (self.meta.get("settings") or {}).get("yb_enable_base_scans_cost_model") == "on"
+        self.sizes = {str(r["oid"]): r for r in ((bundle.stats or {}).get("environment") or {}).get("relation_sizes")
+                      or [] if r.get("oid") is not None}
+        self._activity()
+
+    # ---- workload rates: write rates per table and full-scan counters, from the usage files
+
+    def _activity(self):
+        """Per table, summed over nodes: write rates (rows/s) and full-scan counters.
+        Writes come from pg_stat_user_tables (n_tup_ins/upd/del) where the server maintains them
+        (PostgreSQL); YugabyteDB keeps those at 0, so then from the rows INSERT/UPDATE/DELETE
+        statements affected in pg_stat_statements. A node counts only when its counters' window is
+        known and at least ACTIVITY_MIN_WINDOW_S: since stats_reset (table counters) or
+        pg_stat_statements_info.stats_reset (statements). PostgreSQL keeps both across restarts, so
+        its start time is no window start; YugabyteDB keeps them in memory, so there it is."""
+        self.writes = {}            # table oid -> {"ins", "upd", "del" (rows/s), "source", "since"}
+        self.full_scans = {}        # table oid -> {"seq_scan", "seq_tup_read", "per_s"}
+        self.activity_note = None
+        counters = any(int(r.get(k) or 0) for u in self.usage for r in u.get("table_usage") or []
+                       for k in ("n_tup_ins", "n_tup_upd", "n_tup_del"))
+        by_name = {(t["schema"], t["name"]): t for t in self.tables.values()}
+        for u in self.usage:
+            meta = u.get("meta") or {}
+            yb = (meta.get("engine") or self.meta.get("engine") or "yugabytedb") == "yugabytedb"
+            boot = parse_ts(meta.get("postmaster_start")) if yb else None
+            end = parse_ts(meta.get("exported_at"))
+            start_tab = parse_ts(meta.get("stats_reset")) or boot
+            start_st = parse_ts(meta.get("statements_reset")) or boot
+            win_tab = (end - start_tab).total_seconds() if end and start_tab else None
+            win_st = (end - start_st).total_seconds() if end and start_st else None
+            if counters and win_tab and win_tab >= ACTIVITY_MIN_WINDOW_S:
+                for r in u.get("table_usage") or []:
+                    t = by_name.get((r["schema"], r["table"]))
+                    if not t:
+                        continue
+                    w = self.writes.setdefault(t["oid"], {"ins": 0.0, "upd": 0.0, "del": 0.0,
+                                                          "source": "pg_stat_user_tables", "since": start_tab})
+                    for k in ("ins", "upd", "del"):
+                        w[k] += int(r.get("n_tup_" + k) or 0) / win_tab
+                    fs = self.full_scans.setdefault(t["oid"], {"seq_scan": 0, "seq_tup_read": 0, "per_s": 0.0,
+                                                               "since": start_tab})
+                    fs["seq_scan"] += int(r.get("seq_scan") or 0)
+                    fs["seq_tup_read"] += int(r.get("seq_tup_read") or 0)
+                    fs["per_s"] += int(r.get("seq_scan") or 0) / win_tab
+            elif win_st and win_st >= ACTIVITY_MIN_WINDOW_S:
+                for st in u.get("statements") or []:
+                    mm = WRITE_STMT_RE.match(st.get("query") or "")
+                    if not mm:
+                        continue
+                    t = self.table_named(mm.group(2).replace('"', "").lower())
+                    if not t:
+                        continue
+                    k = {"insert": "ins", "update": "upd", "delete": "del"}[mm.group(1).split()[0].lower()]
+                    w = self.writes.setdefault(t["oid"], {"ins": 0.0, "upd": 0.0, "del": 0.0,
+                                                          "source": "pg_stat_statements", "since": start_st})
+                    w[k] += _num(st.get("rows")) / win_st
+        if self.usage and not self.writes:
+            self.activity_note = ("Write rates unavailable: " + (
+                "the usage files have no window start (re-collect with the current export-usage.sql)"
+                if not any((u.get("meta") or {}).get("postmaster_start") for u in self.usage) else
+                f"the counters' window is unknown or under {ACTIVITY_MIN_WINDOW_S // 3600} hour(s) (PostgreSQL: run "
+                "pg_stat_reset() / pg_stat_statements_reset() and collect again after a representative period), "
+                "or no statement wrote rows")
+                + "; hot-spot severities stay schema-based.")
+
+    def write_rate(self, t, kinds=("ins", "upd", "del")):
+        """Rows written per second to table t (a partitioned parent: its partitions too), or None."""
+        oids = [t["oid"]] + [p["oid"] for p in self.partitions(t)] if t.get("relkind") == "p" else [t["oid"]]
+        hits = [self.writes[o] for o in oids if o in self.writes]
+        if not hits:
+            return None
+        return sum(w[k] for w in hits for k in kinds)
+
+    def rate_text(self, t, kinds=("ins",), what="inserts"):
+        """"~12 inserts/s (pg_stat_statements since 2026-11-01)" or ""."""
+        r = self.write_rate(t, kinds)
+        if r is None:
+            return ""
+        w = next((self.writes[o] for o in [t["oid"]] + [p["oid"] for p in self.partitions(t)] if o in self.writes))
+        return f"~{fmt_rate(r)} {what}/s ({w['source']} since {w['since']:%Y-%m-%d})"
+
+    def bytes_of(self, obj):
+        """Size of a table (total, with its indexes) or an index, in bytes, or None."""
+        r = self.sizes.get(str(obj["oid"]))
+        if not r:
+            return None
+        return r.get("total_bytes") if r.get("relkind") in ("r", "m", "p") else r.get("bytes")
 
     # ---- helpers
 
@@ -524,9 +676,11 @@ class Findings:
             if refs:
                 d["queryids"] = [r["queryid"] for r in refs]
 
-    def sorted(self):
-        out = sorted(self.items, key=lambda f: (SEV_ORDER[f["severity"]],
-                                                EVIDENCE_ORDER[f["evidence"]], f["rule"], f["object"]))
+    def sorted(self, weight=None):
+        """Most severe first; within a rule, the largest object first (weight: finding -> bytes)."""
+        w = {id(f): (weight(f) if weight else 0) or 0 for f in self.items}
+        out = sorted(self.items, key=lambda f: (SEV_ORDER[f["severity"]], EVIDENCE_ORDER[f["evidence"]],
+                                                f["rule"], -w[id(f)], f["object"]))
         for n, f in enumerate(out, 1):
             f["id"] = f"F{n:03d}"
         return out
@@ -738,6 +892,13 @@ def inner_bucket(m, t, i, mono_key):
     -> (sql, hashed columns)"""
     col = bucket_hash_cols(t, i, mono_key)
     return f"(yb_hash_code({col}) % {m.buckets}) ASC", col
+
+
+def pk_ddl(i):
+    """A primary key as the constraint DDL ysql_dump writes (for display)."""
+    t = i["table"]
+    con = i["backs_constraint"] or f"{t['name']}_pkey"
+    return f"ALTER TABLE ONLY {tname(t)} ADD CONSTRAINT {qi(con)} PRIMARY KEY ({index_keys_sql(i)})"
 
 
 def pk_alter(t, i, keys):
@@ -1250,10 +1411,13 @@ def rule_redundant(m, F):
             if e["keys"][0]["opt"] != "HASH" and m.monotonic(t, e["keys"][0])[0]:
                 confirm.append(f"{e['name']} leads with a monotonic range column: fix that hotspot before "
                                f"routing {r['name']}'s traffic to it.")
-            F.add("redundant-index", "medium", "schema", r["fq"],
+            gain, rate = drop_gain(m, t, [r])
+            F.add("redundant-index", "high" if rate is not None and rate >= HOT_WRITES else "medium",
+                  "schema", r["fq"],
                   "Redundant index",
                   f"{r['name']} ({key_text(r)}) is covered by {e['name']} ({key_text(e)})."
                   + (f" Notes: {'; '.join(notes)}." if notes else ""),
+                  (f"{gain} " if gain else "") +
                   "Drop it after confirming nothing depends on it. Every index adds a write per row change.",
                   REF["index"] + "#redundant-indexes",
                   actions=[act("drop", f"DROP INDEX IF EXISTS {iname(r)};", "drop", target=r["fq"],
@@ -1387,6 +1551,40 @@ def rule_pk_range_twin(m, F):
                   data={"indexes": [pk["definition"], i["definition"]]})
 
 
+UPDATED_COL_RE = re.compile(r"modif|updat|chang|last_?(?:seen|activity|login)", re.I)
+
+
+def drop_gain(m, t, idxs):
+    """What dropping indexes `idxs` of table t saves -> (text, writes per second or None):
+    "frees ~1.2 GB; the table takes ~340 writes/s (pg_stat_statements since ...), each also
+    updating this index", or "" when neither size nor rate is known."""
+    sizes = [m.bytes_of(i) for i in idxs]
+    total = sum(x for x in sizes if x) if any(sizes) else None
+    rate = m.write_rate(t)
+    parts = []
+    if total:
+        parts.append(f"frees ~{fmt_bytes(total)}" + (" (tablet-leader estimate)" if m.meta.get("engine") != "postgresql" else ""))
+    if rate is not None:
+        parts.append(f"the table takes {m.rate_text(t, ('ins', 'upd', 'del'), 'writes')}, each also updating "
+                     + ("this index" if len(idxs) == 1 else "these indexes"))
+    return ("Dropping " + ("it" if len(idxs) == 1 else "them") + " " + "; ".join(parts) + "." if parts else "",
+            rate)
+
+
+def write_load(m, t, col):
+    """How hard the write tail of a growing column `col` is hit, from the measured write rate ->
+    None without rates, else {"rate", "text", "sev", "quiet"}. Inserts count; updates count too for
+    a modified/updated-time column (an update moves its entry to the hot end). quiet: below
+    WARM_WRITES rows/s, which one tablet leader absorbs (no need for the bucket rebuild)."""
+    name = col["expr"] if isinstance(col, dict) else col
+    kinds, what = (("ins", "upd"), "inserts+updates") if UPDATED_COL_RE.search(name) else (("ins",), "inserts")
+    r = m.write_rate(t, kinds)
+    if r is None:
+        return None
+    sev = "high" if r >= HOT_WRITES else ("medium" if r >= WARM_WRITES else "low")
+    return {"rate": r, "text": m.rate_text(t, kinds, what), "sev": sev, "quiet": r < WARM_WRITES}
+
+
 def rule_monotonic_range(m, F):
     for i in m.indexes:
         if i["am"] != "lsm" or i["is_partition"] or not i["keys"] or lead_fixed_by_predicate(i):
@@ -1403,6 +1601,9 @@ def rule_monotonic_range(m, F):
             continue
         what = "Primary key" if i["is_pk"] else "Index"
         sev = "high" if conf == "high" else "medium"
+        load = write_load(m, t, k0)
+        if load:
+            sev = load["sev"]
         rec = (f"Every insert lands on the last tablet of {i['name']}; tablet splitting moves the hotspot, "
                f"it doesn't remove it. Options: HASH it if no range scans are needed; "
                f"a bucket prefix ((yb_hash_code({bucket_hash_cols(t, i, k0)}) % N) ASC, {k0['expr']} {k0['opt']}) "
@@ -1413,7 +1614,8 @@ def rule_monotonic_range(m, F):
         profiles = {"minimal": f"No change: {i['name']} keeps `{k0['expr']} {k0['opt']}`, so inserts keep landing on "
                                "its newest tablet. Fine while the insert rate fits one tablet leader; range scans "
                                "and ORDER BY keep working as they do now."}
-        if not ideal():
+        quiet = load and load["quiet"]
+        if not ideal() or quiet:
             actions = []
         elif i["is_pk"]:
             rec += " Changing a PK rewrites the table."
@@ -1432,13 +1634,19 @@ def rule_monotonic_range(m, F):
         else:
             actions = replace_index(i, bucket_keys(m, i, k0), bucket_split(m.buckets),
                                     note=f"A1 bucket prefix, N={m.buckets}")
-        F.add("monotonic-range-key", sev, "schema", i["fq"],
+        if quiet:
+            rec = (f"At {load['text']}, one tablet leader absorbs this write tail: no change is needed now, in "
+                   f"either change set. Revisit if the rate grows past ~{WARM_WRITES}/s; the fix then: " + rec)
+        F.add("monotonic-range-key", sev, "workload" if load else "schema", i["fq"],
               f"{what} leads with a monotonic range column",
-              f"{i['name']} on {t['fq']} is range-sharded on `{k0['expr']} {k0['opt']}` ({reason}).",
+              f"{i['name']} on {t['fq']} is range-sharded on `{k0['expr']} {k0['opt']}` ({reason})."
+              + (f" Measured write load: {load['text']}." if load else ""),
               rec, REF["hotspots"], actions=actions, confidence=conf,
               confirm=([] if conf == "high" else [f"Is {t['fq']}.{k0['expr']} set to the current time on insert or update?"])
               + ([f"Do queries range-scan or ORDER BY {t['fq']}.{k0['expr']}?"] if i["is_pk"] else []),
               data={"definition": i["definition"], "profiles": dict(profiles, ideal=(
+                  f"No change either: at {load['text'] if load else ''}, the write tail fits one tablet leader."
+                  if quiet else
                   f"HASH the primary key on {k0['expr']} (full table rewrite): inserts spread over all tablets; "
                   "range scans and ORDER BY on the key lose their index order." if i["is_pk"] else
                   f"A1 bucket prefix (N={m.buckets}): inserts spread over {m.buckets} tablets; ORDER BY "
@@ -1453,6 +1661,8 @@ def rule_lowcard_hash(m, F):
         t = i["table"]
         if lead_fixed_by_predicate(i):
             continue                                   # reported by partial-keyed-on-predicate
+        if any(k["base_type"] in TIME_TYPES for k in i["keys"][:i["hash_count"]]):
+            continue                                   # reported by hash-on-range-type
         # a HASH key that is the whole key of a unique index (or the PK) has one hash value per row
         if (i["is_unique"] or i["is_pk"]) and i["hash_count"] == len(i["keys"]):
             continue
@@ -1683,8 +1893,9 @@ def rule_range_tails(m, F):
             continue
         what = (f"`{k0['expr']}` has ~{int(nd)} values" if lowcard else
                 f"one `{k0['expr']}` value holds {top:.0%} of rows")
+        load = write_load(m, t, mono_key or (t["pk"]["keys"][0] if t["pk"] else k0))
         actions = []
-        if mono_key is not None and not i["is_unique"]:
+        if mono_key is not None and not i["is_unique"] and not (load and load["quiet"]):
             bexpr, bcol = inner_bucket(m, t, i, mono_key)
             rest = [key_sql(c) for c in i["keys"] if c is not k0]
             bucketed = ", ".join([key_sql(k0), bexpr] + rest)
@@ -1697,16 +1908,22 @@ def rule_range_tails(m, F):
                 actions.append(manual(replace_index(i, f"{k0['expr']} HASH, {key_sql(mono_key)}")[0]["sql"],
                                       note=f"option C: only if every query filters on {k0['expr']}: HASH spreads "
                                            "the other values, but the dominant value stays on one tablet"))
-        F.add("range-hot-tails", "medium", src or ("stats" if skewed else "schema"), i["fq"],
+        rec = (("Fine if writes spread across values and values ≥ nodes; a hot spot if most writes share one value. "
+                if lowcard else
+                f"The dominant {k0['expr']} value's writes all go to one tablet. ")
+               + "Bucket inside each value (A1 on the primary key, so a batch inserted in one transaction "
+               "doesn't share one bucket), or drop the monotonic column if nothing filters/sorts on it.")
+        if load and load["quiet"]:
+            rec = (f"At {load['text']}, these write tails fit one tablet leader each: no change is needed now. "
+                   f"Revisit if the rate grows past ~{WARM_WRITES}/s; the options then: " + rec)
+        F.add("range-hot-tails", load["sev"] if load else "medium",
+              "workload" if load else (src or ("stats" if skewed else "schema")), i["fq"],
               "One write hot spot per value" if lowcard else "Write hot spot on a dominant value",
               f"{i['name']} on {t['fq']} is range-sharded on ({key_text(i)}): {what} and {cause}, so new and "
               f"updated rows for each value land at the {where} of that value's range. Splits don't divide those "
-              "writes: the monotonic column sorts before the primary-key suffix.",
-              ("Fine if writes spread across values and values ≥ nodes; a hot spot if most writes share one value. "
-               if lowcard else
-               f"The dominant {k0['expr']} value's writes all go to one tablet. ")
-              + "Bucket inside each value (A1 on the primary key, so a batch inserted in one transaction "
-              "doesn't share one bucket), or drop the monotonic column if nothing filters/sorts on it.",
+              "writes: the monotonic column sorts before the primary-key suffix."
+              + (f" Measured write load: {load['text']}." if load else ""),
+              rec,
               REF["hotspots"] + "#a1-inside-a-low-cardinality-value", actions=actions,
               confidence="medium",
               confirm=[f"What share of new/updated rows get the same {k0['expr']} value?"]
@@ -1726,7 +1943,8 @@ def rule_presplit(m, F):
         rows = m.rows(t)
         if not rows or rows < PRESPLIT_ROWS:
             continue
-        sev = "medium" if rows >= LARGE_TABLE else "low"
+        size = m.bytes_of(i if not i["is_pk"] else t)
+        sev = "medium" if rows >= LARGE_TABLE or (size or 0) >= 1 << 30 else "low"
         # split points are positional: stop at the first expression key (e.g. a bucket)
         cols = []
         for c in i["keys"]:
@@ -1763,7 +1981,8 @@ def rule_presplit(m, F):
         else:
             how = f"{split_live} (rebuilding a primary key or unique index means a table rewrite)"
         F.add("range-single-tablet", sev, "stats", i["fq"], "Range-sharded relation on a single tablet",
-              f"{i['name']} on {t['fq']} ({int(rows):,} rows) is range-sharded and has 1 tablet: all reads and "
+              f"{i['name']} on {t['fq']} ({int(rows):,} rows" + (f", {fmt_bytes(size)}" if size else "")
+              + ") is range-sharded and has 1 tablet: all reads and "
               "writes go to one tablet leader until auto-splitting catches up, and a small index can stay below "
               f"the split size threshold for a long time.{fixed}",
               f"Confirm the tablet count first (the catalog value can be stale). If it is still 1, {how}. Create "
@@ -1863,8 +2082,10 @@ def partial_fixed_lead(m, F, i):
     if pk and all(c["attnum"] for c in pk["keys"]):
         pk_keys = index_keys_sql(pk) if pk["hash_count"] else \
             ", ".join([key_sql(pk["keys"][0], "HASH")] + [key_sql(c) for c in pk["keys"][1:]])
+    gain, _ = drop_gain(m, t, [i])
     drop = manual(f"DROP INDEX IF EXISTS {iname(i)};", target=i["fq"], kind="drop",
-                  note=f"option A: drop it (the rows WHERE {pred} are most of the table, or no query lists them alone)")
+                  note=f"option A: drop it (the rows WHERE {pred} are most of the table, or no query lists them alone)"
+                       + (f". {gain}" if gain else ""))
     opts = []
     if pk_keys and not _same_rows_index(t, i, pk_keys, full_ok=False):
         rb = replace_index(i, pk_keys)
@@ -1981,13 +2202,35 @@ def rule_fk(m, F):
                   actions=actions)
 
 
+INT_MAX = {"smallint": 32_767, "integer": 2_147_483_647}
+
+
 def rule_int_sequences(m, F):
+    """INT/SMALLINT sequences behind a column. With the sequence's last value (stats.json), the share
+    of the type's range used decides severity: ≥ 80% high, ≥ 50% medium; with the owning table's
+    insert rate, also the time left (under a year: high)."""
     for s in m.sequences:
         if s["type"] in ("integer", "smallint") and s.get("owned_by"):
             tbl, col = s["owned_by"].rsplit(".", 1)
             seq = f"{qi(s['schema'])}.{qi(s['name'])}"
-            F.add("int-sequence", "low", "schema", s["owned_by"], "Sequence-backed INT column",
-                  f"{s['owned_by']} uses a {s['type']} sequence ({s['schema']}.{s['name']}).",
+            top, last = INT_MAX[s["type"]], s.get("last_value")
+            used = last / top if isinstance(last, (int, float)) and last > 0 else None
+            t = m.table_named(tbl.lower())
+            rate = m.write_rate(t, ("ins",)) if t else None
+            days = (top - last) / rate / 86400 if used is not None and rate else None
+            sev = "low"
+            if used is not None and used >= 0.8 or days is not None and days < 365:
+                sev = "high"
+            elif used is not None and used >= 0.5:
+                sev = "medium"
+            usage = ""
+            if used is not None:
+                usage = f" Its last value is {last:,} of {top:,} ({used:.1%} used)"
+                usage += (f"; at {m.rate_text(t)}, it runs out in about {days:,.0f} days (sooner: cached values "
+                          "are skipped)." if days is not None else ".")
+            F.add("int-sequence", sev, "stats" if used is not None else "schema", s["owned_by"],
+                  "Sequence-backed INT column",
+                  f"{s['owned_by']} uses a {s['type']} sequence ({s['schema']}.{s['name']}).{usage}",
                   "Use BIGINT (GENERATED ... AS IDENTITY). Sequence values are cached per connection "
                   "(ysql_sequence_cache_minval, default 100), so values burn faster than rows are inserted.",
                   REF["hotspots"],
@@ -2078,10 +2321,14 @@ def rule_unused(m, F):
             unused[i["table"]["fq"]].append(i)
     resets = sorted({str(u["meta"].get("stats_reset")) for u in m.usage})
     for fq, idx in unused.items():
+        t = idx[0]["table"]
+        gain, _ = drop_gain(m, t, idx)
+        sized = [f"{i['name']} ({fmt_bytes(m.bytes_of(i))})" if m.bytes_of(i) else i["name"] for i in idx]
         F.add("unused-index", "medium" if full else "info", "workload", fq,
               f"{len(idx)} index(es) never scanned",
               f"idx_scan = 0 on {len(nodes)} of {m.node_count or '?'} node(s) (stats reset: {', '.join(resets)}): "
-              + ", ".join(i["name"] for i in idx) + ".",
+              + ", ".join(sized) + ".",
+              (f"{gain} " if gain else "") +
               "Candidates to drop if the observation window covers a full business cycle (month-end, batch "
               "jobs). Unused is not the same as redundant: an unused index may still be the right one for a "
               "rare query." + ("" if full else " Not all nodes were collected: usage counters are per node."),
@@ -2202,8 +2449,49 @@ def rule_inefficient_statements(m, F):
                     "queryids": [s["queryid"]], "_links": links})
 
 
+def rule_table_full_scans(m, F):
+    """Tables read in full again and again, from pg_stat_user_tables (seq_scan, seq_tup_read; summed
+    over nodes; PostgreSQL maintains them, YugabyteDB doesn't: there scan-heavy-statement covers
+    this from pg_stat_statements). Works without statements, and links to the statement findings on
+    the same table when there are some. Partitions count toward their parent."""
+    agg = {}
+    for oid, fs in m.full_scans.items():
+        t = m.tables.get(str(oid))
+        if not t:
+            continue
+        if t.get("is_partition") and t.get("parent"):
+            t = m.table_named(t["parent"].replace('"', "").lower()) or t
+        a = agg.setdefault(t["oid"], {"t": t, "seq_scan": 0, "seq_tup_read": 0, "per_s": 0.0, "since": fs["since"]})
+        for k in ("seq_scan", "seq_tup_read", "per_s"):
+            a[k] += fs[k]
+    stmt_rules = ("statement-no-index", "statement-weak-index", "hash-key-partly-bound", "range-on-hash-column")
+    for a in agg.values():
+        t, n = a["t"], a["seq_scan"]
+        if n < FULL_SCANS_MIN:
+            continue
+        avg = a["seq_tup_read"] / n
+        rows = m.rows(t)
+        if avg < FULL_SCAN_ROWS or (rows is not None and rows < SMALL_TABLE):
+            continue
+        sev = "high" if a["per_s"] >= 1 and avg >= 100_000 else ("medium" if avg >= 10_000 else "low")
+        size = m.bytes_of(t)
+        links = [f for f in F.items if f["rule"] in stmt_rules and f["object"] == t["fq"]]
+        detail = (f"{t['fq']} was read in full {n:,} times since {a['since']:%Y-%m-%d} (~{fmt_rate(a['per_s'])}/s), "
+                  f"~{avg:,.0f} rows per scan, {a['seq_tup_read']:,} rows in all"
+                  + (f"; the table is {fmt_bytes(size)}" if size else "") + " (pg_stat_user_tables, all nodes).")
+        rec = ("{links}. " if links else
+               "No statement check covers this table (pg_stat_statements missing, reset, or the scans come from "
+               "statements it can't parse): find the statements that scan it (pg_stat_statements ordered by "
+               "rows / calls, or the application's queries on this table) and give their filters an index. ")
+        rec += "A full scan of a large table reads every tablet; on YugabyteDB each one is a network round trip."
+        F.add("table-full-scans", sev, "workload", t["fq"], "Table read in full repeatedly", detail, rec,
+              REF["index"], confidence="medium",
+              data={"seq_scan": n, "seq_tup_read": a["seq_tup_read"], "_links": links})
+
+
 def resolve_links(findings):
-    """Turn a scan-heavy finding's links to the statement findings that cover it into their ids."""
+    """Turn a finding's links (data["_links"]: the statement findings that cover it) into their ids
+    in its recommendation's {links} placeholder."""
     for f in findings:
         links = f["data"].pop("_links", None)
         if links:
@@ -2864,7 +3152,7 @@ def rule_settings(m, F):
 RULES = [rule_no_pk, rule_invalid, rule_hash_on_range_type, rule_monotonic_range, rule_lowcard_hash,
          rule_skew_or_nulls, rule_range_tails, rule_presplit, rule_partial, rule_redundant, rule_pk_range_twin,
          rule_fk, rule_int_sequences, rule_gin, rule_analyze, rule_unused, rule_statement_access,
-         rule_inefficient_statements, rule_settings]
+         rule_table_full_scans, rule_inefficient_statements, rule_settings]
 
 
 # --------------------------------------------------------------------------- validation & output
@@ -2888,6 +3176,8 @@ def validate(b, m):
         w.append("No usage/*.json: unused-index checks skipped.")
     if not b.statements:
         w.append("No statements: workload-backed checks skipped; findings stay at schema/stats evidence.")
+    if m.activity_note:
+        w.append(m.activity_note)
     return w
 
 
@@ -2895,10 +3185,53 @@ def load_render():
     return load_sibling("render")
 
 
+def environment_summary(b, m):
+    """A compact view of the server for the report: engine, sizes, largest tables, object counts,
+    data types, extensions and connections (all nodes). None for a schema-only review."""
+    env = (b.stats or {}).get("environment")
+    if not env:
+        return None
+    rel = env.get("relation_sizes") or []
+    tables = sorted((r for r in rel if r.get("relkind") in ("r", "m", "p") and r.get("total_bytes") is not None),
+                    key=lambda r: -(r["total_bytes"] or 0))
+    kinds = {"r": "tables", "p": "partitioned tables", "i": "indexes", "I": "partitioned indexes",
+             "v": "views", "m": "materialized views", "S": "sequences", "f": "foreign tables", "c": "types"}
+    counts = defaultdict(int)
+    for o in env.get("object_counts") or []:
+        k = o["kind"]
+        counts[kinds.get(k, "functions" if k.startswith("function:") else k + "s")] += o["objects"]
+    db = m.meta.get("database")
+    db_bytes = next((d["bytes"] for d in env.get("database_sizes") or [] if d.get("database") == db), None)
+    if db_bytes is None and rel:
+        db_bytes = sum(r["bytes"] or 0 for r in rel)          # YugabyteDB: no pg_database_size
+    conns = defaultdict(int)
+    for u in b.usage:
+        for a in u.get("activity") or []:
+            conns[a.get("state") or "unknown"] += int(a.get("sessions") or 0)
+    busy = sorted(((t, m.write_rate(t)) for t in m.tables.values()
+                   if not t.get("is_partition") and m.write_rate(t)), key=lambda x: -x[1])[:5]
+    return {
+        "busiest_tables": [{"table": t["fq"], "writes_per_s": round(r, 3),
+                            "source": m.writes.get(t["oid"], next(iter(m.writes.values())))["source"]}
+                           for t, r in busy],
+        "engine": m.meta.get("engine") or ("yugabytedb" if m.meta.get("node_count") else None),
+        "database_bytes": db_bytes,
+        "database_bytes_estimated": db_bytes is not None and not env.get("database_sizes"),
+        "largest_tables": [{"table": f"{r['schema']}.{r['name']}", "total_bytes": r["total_bytes"],
+                            "indexes_bytes": r.get("indexes_bytes")} for r in tables[:10]],
+        "object_counts": dict(sorted(counts.items(), key=lambda x: -x[1])),
+        "data_types": (env.get("data_types") or [])[:12],
+        "extensions": env.get("extensions") or [],
+        "connections": dict(conns),
+        "stats_reset": sorted({str(u["meta"].get("stats_reset")) for u in b.usage if u["meta"].get("stats_reset")}),
+    }
+
+
 def write_outputs(out, b, m, findings, warnings, fmt="html"):
     os.makedirs(out, exist_ok=True)
     doc = {
         "format": "yb-schema-review/findings/v1", "meta": m.meta, "warnings": warnings,
+        "environment": environment_summary(b, m),
         "statement_source": b.statement_source, "statement_count": len(b.statements),
         "usage_file_count": len(b.usage), "table_count": len(m.tables), "index_count": len(m.indexes),
         "top_statements": b.statements[:TOP_STATEMENTS], "findings": findings,
@@ -2918,13 +3251,30 @@ def analyze_profile(args, profile):
     F = Findings()
     for rule in RULES:
         rule(m, F)
-    findings = F.sorted()
+    idx_by_fq = {i["fq"]: i for i in m.indexes}
+    tab_by_fq = {t["fq"]: t for t in m.tables.values()}
+
+    def weight(f):
+        o = f["object"]
+        obj = idx_by_fq.get(o) or tab_by_fq.get(o) or tab_by_fq.get(o.rsplit(".", 1)[0])
+        return m.bytes_of(obj) if obj else 0
+    findings = F.sorted(weight)
     resolve_links(findings)
     # every finding about an existing index carries its current definition (shown in the report)
     defs = {i["fq"]: i["definition"] for i in m.indexes}
     for f in findings:
         if f["object"] in defs and "redundant" not in f["data"]:
             f["data"].setdefault("definition", defs[f["object"]])
+    # a primary key is shown as the constraint, not as the unique index behind it (display only:
+    # each index's own definition still drives rollbacks)
+    pk_defs = {i["definition"]: pk_ddl(i) for i in m.indexes if i["is_pk"]}
+    for f in findings:
+        d = f["data"]
+        for k, label in (("definition", "definition_label"), ("redundant", "redundant_label"),
+                         ("covered_by", "covered_by_label")):
+            if d.get(k) in pk_defs:
+                d[k] = pk_defs[d[k]]
+                d[label] = "primary key"
     return b, m, findings
 
 

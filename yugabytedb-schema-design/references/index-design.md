@@ -112,8 +112,8 @@ but only encoded (`ybctid`), and the query can't read the value back from it. A 
 or sorts on a PK column needs that column in `INCLUDE` (or in the key) for an Index Only Scan:
 
 ```sql
--- SELECT session_log_id FROM log WHERE tenant_id = $1 AND agent_id = $2   (PK: (tenant_id, session_log_id))
-CREATE INDEX idx_log_tenant_agent ON log (tenant_id ASC, agent_id ASC) INCLUDE (session_log_id);
+-- SELECT order_id FROM orders WHERE tenant_id = $1 AND customer_id = $2   (PK: (tenant_id, order_id))
+CREATE INDEX idx_orders_tenant_customer ON orders (tenant_id ASC, customer_id ASC) INCLUDE (order_id);
 ```
 
 Don't INCLUDE wide columns (`json`, `jsonb`, `bytea`, large text): they are copied into every index
